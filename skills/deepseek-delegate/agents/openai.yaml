@@ -1,0 +1,4 @@
+interface:
+  display_name: "DeepSeek via OpenCode"
+  short_description: "Delegate scoped code and review jobs to Flash"
+  default_prompt: "Use $deepseek-delegate to delegate a scoped coding task and verify the result."

@@ -1,0 +1,16 @@
+{
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "default_agent": "codex-worker",
+  "permissions": [
+    {"action":"*", "resource":"*", "effect":"deny"},
+    {"action":"read", "resource":"*", "effect":"allow"},
+    {"action":"edit", "resource":"*", "effect":"allow"},
+    {"action":"grep", "resource":"*", "effect":"allow"},
+    {"action":"glob", "resource":"*", "effect":"allow"},
+    {"action":"external_directory", "resource":"*", "effect":"deny"},
+    {"action":"shell", "resource":"*", "effect":"deny"},
+    {"action":"subagent", "resource":"*", "effect":"deny"},
+    {"action":"skill", "resource":"*", "effect":"deny"},
+    {"action":"execute", "resource":"*", "effect":"deny"}
+  ]
+}

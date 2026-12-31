@@ -1,0 +1,9 @@
+<!-- deepseek-delegate:start -->
+## Delegation
+
+Use the deepseek-delegate skill for substantial coding and testing when the
+user authorizes sending the selected files to DeepSeek. Keep private data
+local. Prefer compact responses and incremental diffs. Codex coordinates,
+reviews the complete patch and verifies the applied result. Respect explicit
+model choices and project instructions.
+<!-- deepseek-delegate:end -->

@@ -1,0 +1,25 @@
+#!/usr/bin/bash
+set -eu
+# One clean mount namespace per invocation. Only OpenCode's own data and the
+# staged directory persist. No original source directory or inherited shell environment.
+here=$(dirname "$(realpath "$0")")
+stage=$(realpath "$1")
+config=${DS_WORKER_CONFIG:-$here/config}
+shift
+mount=--bind
+if [[ ${1-} == --read-only ]]; then
+  mount=--ro-bind
+  shift
+fi
+exec /usr/bin/bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc --unshare-uts \
+  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+  --proc /proc --dev /dev --tmpfs /tmp \
+  --ro-bind /etc/ssl /etc/ssl --ro-bind /etc/ca-certificates /etc/ca-certificates \
+  --ro-bind /etc/resolv.conf /etc/resolv.conf --ro-bind /etc/hosts /etc/hosts \
+  --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
+  --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf \
+  --clearenv --setenv HOME "$HOME" --setenv PATH /usr/bin --setenv LANG C.UTF-8 \
+  --setenv USER "$(id -un)" --setenv SHELL /usr/bin/bash --setenv TERM dumb \
+  --bind "$HOME/.local/share/opencode" "$HOME/.local/share/opencode" \
+  --ro-bind "$config" "$HOME/.config" \
+  "$mount" "$stage" /work --chdir /work /usr/bin/opencode "$@"
