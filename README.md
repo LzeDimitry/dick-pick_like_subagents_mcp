@@ -1,16 +1,58 @@
-# DeepSeek Worker MCP для Codex
+# DeepSeek Worker MCP for Codex
 
-Codex делегує роботу DeepSeek через OpenCode, отримує короткий звіт і перевіряє патч. Робітник редагує копію вибраних файлів. Зміни в оригіналі потребують окремого виклику `ds_apply` із ревізією. CLI `ds-worker` та 16 інструментів MCP керують тими самими завданнями.
+Delegate code edits, reviews and test runs to DeepSeek through OpenCode. Codex receives a short report and can inspect the patch before applying it. The worker edits a staged copy of selected files. Only `ds_apply` or `ds-worker apply` writes a reviewed revision back to the project.
 
-> До зовнішнього сервісу потрапляють завдання, повідомлення, вибраний контекст і, за ввімкненого автовиправлення, доступна для передачі діагностика. Перед запуском перевір файли. Використовуй автоматичні перевірки лише для довіреного коду.
+The `ds-worker` CLI and the 16 MCP tools share the same jobs. You can start a task in Codex and check it from a terminal.
 
-## Встановлення
+> **Before you delegate**
+> DeepSeek receives the task, messages and selected context. Automatic fixes can also send test diagnostics. Check for secrets before sharing files. Run automated checks only on trusted code.
 
-Потрібен Linux із користувацьким сеансом systemd, підтримкою просторів імен користувача та Bubblewrap з опцією `--disable-userns`. Сценарій `sandbox` розраховано на системні виконувані файли в `/usr/bin`, зокрема `opencode`, `bwrap`, `bash`, `git` і `python3`. Перевірені версії інструментів — Python 3.13 для MCP, OpenCode 2.2.7 і Codex CLI 0.180.0. Для команд нижче також потрібен `uv`.
+[Installation](#installation) · [CLI quick start](#cli-quick-start) · [Pipelines](#task-pipelines) · [Troubleshooting](#troubleshooting) · [Data and costs](#data-and-costs)
 
-Для повної діагностики встанови системні pytest, Node.js з npm та Rust із Cargo, rustfmt і Clippy. Сповіщення використовують `notify-send`. Підключи OpenCode Go через `opencode auth login` з доступом до `opencode-go/deepseek-v4.1-flash`. Облікові дані зберігай поза репозиторієм.
+## Installation
 
-Для першого встановлення виконай з кореня клонованого репозиторію. Якщо раніше вже встановлював сервер або навичку, спочатку перевір наявні шляхи та реєстрацію через `codex mcp get deepseek-worker`.
+### 1. Check the Linux prerequisites
+
+Run the worker as your normal user in a Linux session with a working systemd user manager. The sandbox needs user namespaces and a version of Bubblewrap that supports `--disable-userns`.
+
+| Component | What to install |
+| --- | --- |
+| System tools | Bash, Git, systemd, Bubblewrap and system Python with `tomllib` (Python 3.11+) |
+| MCP runtime | `uv` to create a Python 3.13 virtual environment and install the pinned MCP package |
+| Clients | Codex CLI and OpenCode with access to `opencode-go/deepseek-v4.1-flash`. Tested with Codex CLI 0.180.0 and OpenCode 2.2.7 |
+| Full test suite | System installations of pytest, Node.js with npm, Rust with Cargo, rustfmt and Clippy |
+| Desktop notifications | `notify-send` (optional) |
+
+On Arch Linux, you can install the prerequisites with `sudo pacman -S --needed git python bubblewrap uv opencode openai-codex`. For the full test suite and desktop notifications, add `python-pytest nodejs npm rust libnotify` if you do not already have equivalent tools.
+
+The sandbox uses absolute paths under `/usr/bin`. An OpenCode executable installed only in your home directory will be invisible inside the sandbox. Use a system installation that provides `/usr/bin/opencode`.
+
+Run these checks in Bash. Resolve any missing programs or errors before continuing.
+
+```bash
+for tool in bash git python3 bwrap systemd-run opencode; do
+  test -x "/usr/bin/$tool" || echo "Missing /usr/bin/$tool"
+done
+/usr/bin/python3 -c 'import tomllib'
+/usr/bin/bwrap --help | grep -F -- --disable-userns
+systemd-run --user --wait --quiet /usr/bin/true
+uv --version
+codex --version
+/usr/bin/opencode --version
+```
+
+### 2. Connect OpenCode and clone the repository
+
+Run `/usr/bin/opencode auth login` and choose OpenCode Go if you have not connected it yet. Keep credentials outside the checkout. The worker mounts OpenCode's data directory at `~/.local/share/opencode` and uses the agent configuration shipped in this repository.
+
+```bash
+git clone https://github.com/LzeDimitry/dick-pick_like_subagents_mcp.git
+cd dick-pick_like_subagents_mcp
+```
+
+### 3. Install the CLI, skill and MCP server
+
+Run the following block from the repository root for a **first install**. It checks for existing paths and an existing Codex registration before copying files. Use the same account you use for Codex. No `sudo` is needed.
 
 ```bash
 (
@@ -24,6 +66,10 @@ Codex делегує роботу DeepSeek через OpenCode, отримує �
       exit 1
     fi
   done
+  if codex mcp get deepseek-worker >/dev/null 2>&1; then
+    echo "Codex already has a deepseek-worker registration" >&2
+    exit 1
+  fi
   mkdir -p "$HOME/.local/bin" "$HOME/.agents/skills" "$app"
   cp -R ./*.py requirements.txt README.md sandbox config tests examples "$app/"
   uv venv --python 3.13 "$app/.venv"
@@ -34,137 +80,167 @@ Codex делегує роботу DeepSeek через OpenCode, отримує �
 )
 ```
 
-Додай `~/.local/bin` до `PATH`, якщо потрібно. Запусти нову сесію Codex і виконай `ds-worker check` у терміналі. Для автоматичного делегування можна додати [приклад інструкцій](examples/AGENTS.md.example) до власного `~/.codex/AGENTS.md`, зберігши чинні правила.
+The installer copies the files. Updating the checkout alone leaves the installed version unchanged.
 
-## Економія контексту Codex
+### 4. Verify the installation
 
-У Codex підключення запускається командою `ds-worker mcp --compact`. Для інших клієнтів `ds-worker mcp` зберігає повний формат. У `ds_spawn`, `ds_resume`, `ds_wait` можна явно вибрати формат.
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+codex mcp get deepseek-worker
+ds-worker check
+ds-worker status
+```
 
-- `view="compact"` повертає результат, статус перевірок і ревізію. Логи, спроби й лічильники залишаються локально. Для довгої відповіді зберігай turn і передавай next_offset.
-- `view="patch"` додає повний патч до 4000 символів на першій сторінці актуального результату. Якщо є зміни, але патч відсутній, скористайся `ds_diff`. Для перевіреної бази доступний `since_revision`.
-- `view="full"` повертає повну діагностику й статистику. За замовчуванням очікування одного завдання становить 40 секунд.
+If needed, add the `export` line to your shell profile. Look for `mcp --compact` in the registration and six `OK` lines from `ds-worker check`. The checks use a local model stub for the end-to-end test. They do not consume Go quota or verify your provider access.
 
-Команда `ds-worker codex-usage --limit 3` з поточної сесії Codex показує локальні лічильники останніх завершених запитів. У поточний незавершений запит дані ще надходять. Значення cached_input_tokens уже входить до input_tokens. reasoning_output_tokens входить до output_tokens. Поза кешем використано uncached_input_tokens. Порівнюй однакові завдання, режим і модель. Ці числа не є тарифом або часткою ліміту підписки.
+### 5. Try it in Codex
 
-## Автоматичне відновлення після HTTP 429
+Start a new Codex session in the repository root. For a first live request, try this prompt. It sends one public test file to DeepSeek and uses your Go quota.
 
-Після підтвердженої відповіді HTTP 429 робітник зберігає ревізію та чекає щонайменше Retry-After. Підтримуються секунди та HTTP-дата. Мінімальна пауза при повторних відмовах зростає від 5 с до 5 хв. Якщо провайдер просить більше часу, пріоритет має його вимога. До очікування додається невеликий випадковий зсув. Інші локальні робітники перед новим викликом також чекають завершення спільної паузи.
+> Use $deepseek-delegate to review only tests/test_streams.py with DeepSeek. Summarize three cases covered by the tests. Do not edit any files.
 
-Під час очікування `status=running`, `phase=rate_limited`. Поля `retry_at` (Unix-час) і `rate_retries` видно через ds_wait, ds_logs і CLI. Після паузи відновлюється той самий ID і turn, за наявності — та сама сесія. Застосування патчів не повторюється. Немає фіксованої кількості повторів HTTP 429. Для скасування виконай `ds-worker stop ID --turn TURN`. Помилки авторизації, оплати, вичерпання часу та інші збої не запускають цей цикл.
+For automatic delegation, merge the [example instructions](examples/AGENTS.md.example) into `~/.codex/AGENTS.md`. Keep your existing project rules.
 
-Очікування відповіді MCP не обмежує тривалість фонового завдання. Діють явно вказані бюджети, зупинка за відсутності прогресу, захист файлів та обмеження ресурсів окремих перевірок. Доступна паралельність залежить від ресурсів комп’ютера та квот провайдера.
+### Troubleshooting
 
-## Швидкий старт
+| Symptom | What to check |
+| --- | --- |
+| `Already exists` | Inspect the reported path and run `codex mcp get deepseek-worker`. If the installation is complete, skip to step 4. |
+| `ds-worker: command not found` | Check `~/.local/bin/ds-worker` and the `PATH` export in step 4. |
+| Sandbox or systemd error | Repeat step 1 as the same user. Check user namespace support, the systemd user session and the location of OpenCode. |
+| Codex cannot see the tools | Check the registration and `~/.agents/skills/deepseek-delegate/SKILL.md`, then start a fresh session. |
+| Checks pass but live requests fail | Verify OpenCode Go authentication, model access and quota. For HTTP 429, let the existing job retry. |
 
-Перевірка без викликів моделі та список завдань
+## Keeping Codex responses compact
+
+The installation above registers `ds-worker mcp --compact` with Codex. Running `ds-worker mcp` without that flag defaults to full responses. Override the default with `view` in `ds_spawn`, `ds_resume` or `ds_wait`.
+
+- `view="compact"` returns the result, check status and revision. Logs, attempts and counters stay local. For long answers, pass the returned `next_offset` as `offset` and keep the same `turn`.
+- `view="patch"` includes the entire patch on the first page if it fits within 4,000 characters. For larger changes, use `ds_diff`. Set `since_revision` to a revision you have already reviewed to see only subsequent changes.
+- `view="full"` returns full diagnostics and statistics. By default the wait for one job is 40 seconds.
+
+Run `ds-worker codex-usage --limit 3` inside a Codex session to see the last three completed turns. `input_tokens` includes `cached_input_tokens`. Use `uncached_input_tokens` for the remainder. `output_tokens` includes `reasoning_output_tokens`. Compare similar tasks using the same model and mode. Token counts alone cannot tell you the price or the remaining subscription quota.
+
+## Automatic recovery after HTTP 429
+
+On HTTP 429, the worker saves the current revision and waits at least as long as the provider requests in `Retry-After` (seconds or an HTTP date). The local delay grows from 5 seconds to 5 minutes, plus a small random offset. A longer provider delay takes precedence. Other local workers share this cooldown before making new calls.
+
+While waiting, the job shows `status=running` and `phase=rate_limited`. Check `retry_at` (Unix time) and `rate_retries` through `ds_wait`, `ds_logs` or the CLI. The worker resumes the same job and turn, reusing the session when available. It never reapplies the patch. HTTP 429 retries have no fixed count. Cancel with `ds-worker stop ID --turn TURN`. Authentication errors, billing errors and timeouts do not trigger this retry loop.
+
+An MCP wait can end while the job continues in the background. Explicit budgets, file safeguards, resource limits on checks and automatic stops for lack of progress still apply. Hardware and provider quotas determine practical concurrency.
+
+## CLI quick start
+
+Check the installation and list jobs without making a model call.
 
 ```bash
 ds-worker check
 ds-worker status
 ```
 
-Приклад рев’ю одного файлу з використанням підписки Go
+Review one file using your Go subscription.
 
 ```bash
 cd ~/.local/share/ds-worker/tests
-ds-worker run review "Поясни, що перевіряють ці тести" --review --effort low -f test_streams.py --wait
+ds-worker run review "Explain what these tests check" --review --effort low -f test_streams.py --wait
 ```
 
-Без `--wait` команда негайно повертає ID для роботи у фоні. В іншому терміналі можна виконати `watch -n 2 ds-worker status`. Для довгого завдання передай текст через стандартний ввід за допомогою `ds-worker run name - < prompt.txt`. Для програмного використання є `--json` після назви підкоманди.
+Omit `--wait` to get the job ID immediately. Monitor progress with `watch -n 2 ds-worker status`. Read a long prompt from standard input with `ds-worker run name - < prompt.txt`. Add `--json` after a subcommand for machine-readable output.
 
-| У Codex через MCP | У терміналі | Що відбувається |
+| In Codex via MCP | In the terminal | What happens |
 |---|---|---|
-| ds_spawn | ds-worker run NAME "Завдання" -f src/main.py | Копіює лише перелічені файли, стартує нова сесія |
-| ds_list | ds-worker status | Останні завдання, час, кількість викликів і останній інструмент |
-| ds_wait | ds-worker wait ID | Очікує, повертає короткий звіт, імена змінених файлів та лічильники |
-| ds_wait з seconds=0 | ds-worker result ID | Показує поточний стан |
-| ds_diff | ds-worker diff ID | Показує сукупну різницю щодо початкового знімка |
-| ds_resume | ds-worker resume ID "Уточнення" --wait | Продовжує ту саму сесію до застосування змін |
-| ds_apply з revision | ds-worker apply ID --revision REV | Перевіряє вихідні файли, застосовує весь патч і перевіряє результат |
-| ds_stop | ds-worker stop ID | Зупиняє фонову службу завдання |
+| ds_spawn | ds-worker run NAME "Task" -f src/main.py | Copies only the listed files, starts a new session |
+| ds_list | ds-worker status | Recent jobs, time, call count and last tool |
+| ds_wait | ds-worker wait ID | Waits, returns a short report, changed file names and counters |
+| ds_wait with seconds=0 | ds-worker result ID | Shows the current state |
+| ds_diff | ds-worker diff ID | Shows the cumulative difference from the initial snapshot |
+| ds_resume | ds-worker resume ID "Clarification" --wait | Continues the same session until changes are applied |
+| ds_apply with revision | ds-worker apply ID --revision REV | Checks the source files, applies the whole patch and checks the result |
+| ds_stop | ds-worker stop ID | Stops the job's background service |
 
-Для MCP обов’язкові `cwd` з абсолютним шляхом та `task`. Список `files` містить відносні шляхи. Типове очікування 40 секунд. Для паралельного запуску вкажи `wait_seconds=0`. Локального обмеження кількості активних робітників немає. Типово timeout=0 вимикає загальний тайм-аут. Явно вказаний timeout у секундах діє на весь запуск, включно з очікуванням після HTTP 429.
+For `ds_spawn`, pass an absolute project path as `cwd`, a `task` and relative paths in `files`. The default wait is 40 seconds. Set `wait_seconds=0` to start work in the background. There is no local worker count limit. The default `timeout=0` disables the overall deadline. A positive timeout of at least five seconds covers the entire run, including HTTP 429 delays.
 
-## Повторні запити та паралельна робота
+## Repeated requests and parallel work
 
-- Для огляду коду вибирай `mode="review"` або `--review`. Копія монтується лише для читання. Для коду, який має змінитися, залиш типовий режим `edit`.
-- Для коротких задач можна вказати `effort="low"` або `--effort low`. У нових завданнях без цього параметра використовується типовий режим моделі. Продовження успадковує вибір.
-- Для кожної нової задачі можна призначити унікальний `request_id` або `--request-id`. Якщо з’єднання обірвалося під час старту, повтори запит із тим самим ідентифікатором і параметрами. Отримаєш поточний стан наявної задачі з `reused=true`. Вміст вихідних файлів заново не зчитується. Для нового знімка використовуй новий ключ.
-- `ds_list(active_only=true)` та `ds-worker status --active` показують активні завдання. Очікування одного завдання не блокує інші виклики MCP. У CLI код виходу 3 означає, що вікно очікування завершилося і робота ще триває.
-- Номер запуску `turn` дозволяє прочитати попередню відповідь і захистити новіший запуск від застарілої команди. У терміналі використовуй `ds-worker result ID --turn 1 --full`. MCP повертає до 3000 символів відповіді за виклик. Для продовження передай `next_offset` у параметрі `offset` з тим самим `turn`. Збережені відповіді не створюють окремих робочих копій для кожного запуску.
-- Для повтору після ранньої зупинки виконай `ds-worker resume ID "Повний опис задачі" --turn 1 --fresh --wait`. У MCP для цього є `ds_resume` з `fresh=true`. Цей режим починає нову розмову та зберігає наявні файли, включно з частковими правками.
+- For code review choose `mode="review"` or `--review`. The copy is mounted read-only. For code that must change, leave the default `edit` mode.
+- For short tasks you can set `effort="low"` or `--effort low`. New jobs without this parameter use the model's default mode. A continuation inherits the choice.
+- For each new job you can assign a unique `request_id` or `--request-id`. If the connection breaks during startup, repeat the request with the same identifier and parameters. You will get the current state of the existing job with `reused=true`. Source file contents are not read again. For a new snapshot use a new key.
+- `ds_list(active_only=true)` and `ds-worker status --active` show active jobs. Waiting for one job does not block other MCP calls. In the CLI exit code 3 means the wait window ended and work is still running.
+- The run number `turn` lets you read a previous response and protect a newer run from a stale command. In the terminal use `ds-worker result ID --turn 1 --full`. MCP returns up to 3000 characters of the response per call. To continue, pass `next_offset` in the `offset` parameter with the same `turn`. Saved responses do not create separate working copies for each run.
+- To retry after an early stop, run `ds-worker resume ID "Full task description" --turn 1 --fresh --wait`. In MCP this is `ds_resume` with `fresh=true`. This mode starts a new conversation and keeps existing files, including partial edits.
 
-## Перевірка результату
+## Checking the result
 
-OpenCode бачить окремий робочий каталог. Якщо файлів не вказано, цей каталог порожній. Обмеження становлять 64 файли UTF-8 та 512 КіБ сумарно на знімок. Доступ до shell для моделі вимкнено. Вона може підготувати зміни в копії. Робітник виконує замовлені перевірки. Codex перевіряє фінальний результат. Стан `done` означає завершення відповіді моделі. Перевір поля `passed`, `checks`, `blocked` та `revision` перед застосуванням.
+OpenCode works in a separate directory. Without selected files or project context it starts empty. Each snapshot can contain up to 64 UTF-8 files totaling 512 KiB. The model can edit the staged copy in edit mode and has no shell access. The worker runs requested checks. A status of `done` means generation finished. Check `passed`, `checks`, `blocked` and `revision` before applying.
 
-Переглядай різницю перед застосуванням, зокрема нові та видалені файли. Внесення змін доступне окремою командою. Якщо оригінали змінилися, почни з актуального знімка. Застосування змін завершує роботу з цією копією. Для звичайного продовження потрібен ID сесії OpenCode. Після збою, зупинки або тайм-ауту доступний також новий запуск із тими самими файлами. Для активного завдання спочатку дочекайся результату або зупини його.
+Review all edits, including new and deleted files. If the originals changed, start from a fresh snapshot. Applying a patch closes the staged copy for further edits. To continue an active job, wait for it to finish or stop it first. A normal resume requires the OpenCode session ID. After a failure, cancellation or timeout, use `fresh=true` to restart with the existing files.
 
-### Версія патча
+### Patch version
 
-`ds_diff` повертає `revision` і до 12 000 символів за раз. Для наступних сторінок передай отримані `revision` та `offset=next_offset`. Виклик `ds_apply` тепер вимагає `id` і `revision`. Якщо після перевірки патч змінився, сервер відхилить стару версію. Перечитай різницю після кожного уточнення.
+`ds_diff` returns `revision` and up to 12,000 characters at a time. For later pages pass the received `revision` and `offset=next_offset`. The `ds_apply` call now requires `id` and `revision`. If the patch changes after checking, the server rejects the old version. Re-read the diff after each clarification.
 
-У CLI `ds-worker diff ID --json` поверне повний патч і версію. Вкажи її у `ds-worker apply ID --revision REV`. Для CLI ревізія також обов’язкова.
+Run `ds-worker diff ID --json` for the complete patch and its revision. Use that exact revision in `ds-worker apply ID --revision REV`.
 
-Запускай тести, що створюють файли, в окремій копії. Інакше нові файли в робочому каталозі завдання змінять патч. Для Python зручно застосувати `python3 -B -m unittest`.
+Run tests that create files in a separate copy. Otherwise new files in the job working directory change the patch. For Python, `python3 -B -m unittest` is convenient.
 
-## Автономна робота й повторне використання контексту
+## Autonomous work and context reuse
 
-Для одного завдання вистачає `ds_spawn`. Коли `auto_continue=true` (типово), OpenCode отримує частину спільного бюджету кроків. За явного сигналу CONTINUE або незавершеного останнього кроку на межі виділеної частини робітник зберігає ревізію й продовжує ту саму сесію. Кількість продовжень не фіксована. Немає прогресу після продовження, закінчився час або загальний бюджет — автоматичне продовження припиняється. Для вимкнення є `--no-auto-continue`. Це окремо від спроб виправлення за діагностикою.
+Use `ds_spawn` for a single job. With the default `auto_continue=true`, the worker divides the step budget into smaller runs. If the model signals `CONTINUE` or reaches the end of a run with an unfinished step, the worker saves the revision and resumes the same session. This continues until the task finishes, progress stops, the deadline expires or the budget runs out. Use `--no-auto-continue` to disable this behavior. Test-driven fixes have a separate retry budget.
 
-Приклад для довіреного проєкту Python. Код, спільний опис і тестова діагностика мають бути придатними для зовнішнього сервісу.
+Example for a trusted Python project. The code, shared description and test diagnostics must be suitable for an external service.
 
 ```bash
-ds-worker run fix "Виправ причину помилки, збережи тести" \
+ds-worker run fix "Fix the cause of the error, keep the tests" \
   -f limits.py -f test_limits.py --checks pytest diff --max-fix-attempts 3 --notify
 ds-worker summary ID
 ds-worker summary ID --path limits.py --symbol bound --revision REV
 ```
 
-Для Node.js використовуй `checks=["npm","diff"]`, для Python — `checks=["pytest","diff"]`. Виконуються системні npm test або pytest у тій самій офлайн-ізоляції, що й Cargo. Завантаження пакетів, довільні команди з MCP і монтування особистих node_modules або venv відсутні. Для pytest вимкнене автозавантаження сторонніх плагінів. Доступні системні залежності й явно надані файли. Лічильники тестів залежать від формату виводу.
+Use `checks=["npm","diff"]` for Node.js or `checks=["pytest","diff"]` for Python. The worker runs `npm test` or `pytest` in the same offline sandbox as Cargo. The sandbox has access to system dependencies and explicitly supplied files. It cannot download packages, run arbitrary MCP commands or mount your personal `node_modules` or virtual environment. Pytest plugin autoloading is disabled. Test counts depend on the output format.
 
-Значення `status` зберігає сумісність із попереднім життєвим циклом. Для рішення про результат використовуй також `outcome`, `passed`, `blocked` і `review_required`.
+For compatibility, `status` tracks the job lifecycle. Use `outcome`, `passed`, `blocked` and `review_required` to decide what to do next.
 
-| outcome | Дія |
+| outcome | Action |
 |---|---|
-| done, needs_review | Перевір вимоги, результати тестів і зміни. Якщо перевірки не замовляли, passed може бути відсутнім |
-| partial | Є незавершена робота або відсутній звіт. Переглянь ds_summary, продовж через ds_resume. До завершення застосування заблоковане |
-| test_failed | Вивчи тип помилки у checks. Для відсутньої залежності або помилки середовища спочатку усунь причину |
-| rate_limited, context_limit | Перевір квоту або скороти контекст. Повторного списання через автоматичну зміну провайдера немає |
-| timeout, failed, stopped | Перевір знімки через ds_logs. За потреби виконай ds_resume з fresh=true і повним завданням |
-| applied | Застосовано після явного вибору ревізії. Для скасування підготуй окремий зворотний патч |
+| done, needs_review | Check the requirements, test results and changes. If no checks were requested, passed may be absent |
+| partial | There is unfinished work or a missing report. Review ds_summary, continue via ds_resume. Applying is blocked until completion |
+| test_failed | Examine the error type in checks. For a missing dependency or environment error, fix the cause first |
+| rate_limited | Wait for automatic recovery from HTTP 429. Check the provider quota if the wait persists |
+| context_limit | Reduce the context before retrying |
+| timeout, failed, stopped | Check the snapshots via ds_logs. If needed, run ds_resume with fresh=true and the full task |
+| applied | Applied after an explicit revision choice. To cancel, prepare a separate reverse patch |
 
-`ds_summary(id)` показує кількість змінених рядків, файлів, орієнтовно визначених функцій і доданих тестів. Для Rust, Python, JS і TS застосовуються евристики. Список містить до 10 файлів на сторінці й перші 10 імен у файлі. Уточни `path` та/або `symbol` для вибіркового перегляду. На наступній сторінці зберігай revision і фільтри. Вибірковий перегляд не охоплює всіх змін. Перед застосуванням перевір повний патч або послідовність перевірених різниць від відомої бази. Для великих патчів view=patch також повертає коротку статистику.
+`ds_summary(id)` shows the number of changed lines, files, roughly identified functions and added tests. Heuristics are used for Rust, Python, JS and TS. The list contains up to 10 files per page and the first 10 names in a file. Specify `path` and/or `symbol` for a selective view. On the next page keep the revision and filters. A selective view does not cover all changes. Before applying, check the full patch or a sequence of checked diffs from a known base. For large patches view=patch also returns brief statistics.
 
-### Група завдань
+### Task pipelines
 
-1. Виклич `ds_project(cwd, files, brief)` один раз. Отримаєш context для незмінного знімка, лічильник файлів та орієнтовний перелік імпортів. Вкажи лише дозволені файли й погоджений опис архітектури. Створення контексту локальне. Для одиночної задачі вкажи `context` замість `files` у ds_spawn із тим самим cwd. Для оновленого проєкту створи новий знімок.
-2. Виклич `ds_pipeline(context=..., tasks=..., notify=true)`. Усі учасники отримують вибрані файли й опис. Елементи без залежностей можуть виконуватись одночасно. У `after` вкажи назви попередників, чиї перевірені робочі копії дозволено передати наступному учаснику. Через контекст Codex код пересилати не потрібно. Усередині групи передаються зміни файлів. Текстові рішення передавай окремо через ds_send.
-3. Виклич `ds_pipeline(id=..., seconds=40)` для стану або `ds_pipeline(id=..., cancel=true)` для скасування. У CLI є `ds-worker pipeline ID --seconds 40` та `--cancel`. Не передавай одночасно id і tasks. `notify=true` надсилає локальне повідомлення через notify-send з ID і результатом. Для доставки потрібна служба сповіщень робочого столу.
-4. Фінальна задача в режимі edit отримує накопичений патч від спільної початкової бази. Перевір і застосуй фінальну версію один раз. Якщо застосувати проміжні патчі до оригіналу, наступна перевірка бази виявить конфлікт. Режим review придатний для перевірки без правок.
+1. Call `ds_project(cwd, files, brief)` to create an immutable local snapshot. It returns a context ID, a file count and an estimated list of imports. Include only approved files and a shareable architecture summary. For a single job, pass `context` in place of `files` to `ds_spawn` with the same `cwd`. Create a new snapshot when the project changes.
+2. Call `ds_pipeline(context=..., tasks=..., notify=true)`. All workers receive the selected files and brief. Independent tasks can run concurrently. List task names in `after` to pass their checked edits to a dependent worker without routing the code through Codex. Use `ds_send` for additional instructions.
+3. Call `ds_pipeline(id=..., seconds=40)` for status or `ds_pipeline(id=..., cancel=true)` to cancel. In the CLI there is `ds-worker pipeline ID --seconds 40` and `--cancel`. Do not pass id and tasks together. `notify=true` sends a local notification via notify-send with the ID and result. A desktop notification service is required for delivery.
+4. Review and apply the cumulative patch from the final edit task once. Applying intermediate patches directly to the original files can cause the final base check to fail. Use `review` mode for read-only checks.
 
-Приклад масиву tasks для MCP або для `ds-worker pipeline --context CONTEXT --tasks tasks.json --notify`.
+Example tasks array for MCP or for `ds-worker pipeline --context CONTEXT --tasks tasks.json --notify`.
 
 ```json
 [
-  {"name":"logic","task":"Виправ обчислення. Збережи тести.","max_steps":60},
-  {"name":"docs","task":"Уточни приклад у README.md. Зміни тільки цей файл."},
-  {"name":"integration","after":["logic","docs"],"task":"Перевір сумісність. Усунь регресії.","checks":["pytest","diff"],"max_fix_attempts":3}
+  {"name":"logic","task":"Fix the calculation. Keep the tests.","max_steps":60},
+  {"name":"docs","task":"Clarify the example in README.md. Change only this file."},
+  {"name":"integration","after":["logic","docs"],"task":"Check compatibility. Fix regressions.","checks":["pytest","diff"],"max_fix_attempts":3}
 ]
 ```
 
-Для CLI створи знімок через `ds-worker project -f limits.py -f test_limits.py -f README.md --brief "Призначення модуля та обмеження"`. Знімки й результати залишаються локально у сховищі ds-worker. Група не має фіксованої межі кількості задач, тривалості або кроків. Якщо явно задано budget, то кожна задача без max_steps резервує 30 кроків. Невдала залежність блокує її нащадків. Злиття незалежних правок працює в копії. Однаковий розпізнаний символ, неоднозначне накладання рядків чи несумісна база можуть потребувати ручного рішення.
+For the CLI create a snapshot via `ds-worker project -f limits.py -f test_limits.py -f README.md --brief "Module purpose and limits"`. Snapshots and results remain local in the ds-worker store. The group has no fixed limit on task count, duration or steps. If a budget is explicitly set, each task without max_steps reserves 30 steps. A failed dependency blocks its descendants. Merging independent edits works in a copy. An identical recognized symbol, ambiguous line overlap or an incompatible base may require a manual decision.
 
-### Скасування застосованих змін
+### Undoing changes
 
-Виклик `ds_rollback(id, revision)` без target для вже застосованого завдання створює окрему пропозицію зворотного патча. Перевір її через ds_diff та застосуй нові ID і revision лише за потреби. Якщо файл локально змінився, операція зупиняється. Для незастосованої копії, як і раніше, передавай target.
+For an applied job, call `ds_rollback(id, revision)` without a target to propose a reverse patch. Inspect it with `ds_diff` and apply the new job ID and revision to undo the edit. The operation stops if a file changed locally. For an unapplied job, use `target` to restore a staged checkpoint.
 
-## Автоматична перевірка Rust
+## Automatic Rust checks
 
-Приклад для довіреного модуля. Параметр `--max-fix-attempts` дозволяє передавати діагностику зовнішній моделі. Переконайся, що в коді та виводі тестів немає приватних даних.
+Example for a trusted module. The `--max-fix-attempts` parameter allows diagnostics to be sent to the external model. Make sure the code and test output contain no private data.
 
 ```bash
-ds-worker run fix "Виправ причину падіння тесту, збережи тести" \
+ds-worker run fix "Fix the cause of the test failure, keep the tests" \
   -f Cargo.toml -f src/lib.rs --effort low --checks check test fmt clippy diff \
   --max-fix-attempts 3 --wait
 ds-worker logs ID
@@ -173,47 +249,46 @@ ds-worker test ID=REV --checks test fmt clippy diff
 ds-worker apply ID --revision REV
 ```
 
-У MCP передай `checks=["check","test","fmt","clippy","diff"]`, `max_fix_attempts=3`. Типово список порожній, кількість спроб дорівнює нулю. За ввімкнених виправлень перша перевірка відбувається перед редагуванням. Після правок робітник повторює перевірку. Незмінна ревізія з помилкою, вичерпаний бюджет, блокування або відсутні залежності зупиняють автоматичні виправлення. Коди й лічильники тестів прив’язані до ревізії. Лічильники зчитуються зі стандартного звіту Rust. Код 1 у `git diff --no-index --check` без виводу означає чисту різницю. CLI повертає код 1 за невдалих замовлених перевірок.
+In MCP pass `checks=["check","test","fmt","clippy","diff"]`, `max_fix_attempts=3`. By default the list is empty and the number of attempts is zero. With fixes enabled the first check runs before editing. After edits the worker repeats the check. Automatic fixes stop on an unchanged revision with an error, an exhausted budget, a block or missing dependencies. Test exit codes and counters are tied to the revision. Counters are read from the standard Rust report. Code 1 in `git diff --no-index --check` with no output means a clean diff. The CLI returns code 1 for failed requested checks.
 
-- `files` використовує вибрані файли. `workspace` додає окремо перелічені `build_files` або повторювані `--build-file`. Ліміт локальних входів 2048 файлів UTF-8, 512 КіБ кожен, разом 16 МіБ. Вони доступні тільки локальним перевіркам. Якщо є такі файли, автоматичне пересилання діагностики й виправлення вимикаються. Перед застосуванням перевіряється актуальність локальних входів.
-- `worktree` під час перевірки створює в пам’яті новий Git-репозиторій із вибраними файлами й тимчасовою гілкою. Історії основного проєкту й доступу до його каталогу Git немає.
-- Кожна перевірка має власний HOME, tmpfs, вимкнену мережу, доступ лише до системних програм, вибраних копій і дозволеного кешу. Ліміти становлять 3 ГіБ пам’яті, 96 процесів і потоків, квоту двох ядер, 120 секунд та 16 КіБ виводу на команду. Для окремого `ds_test` загальний час 40 секунд. Для автоматичних перевірок діє спільний тайм-аут запуску. Виконується фіксований список команд. Для недовіреного коду використовуй окрему VM.
-- Для затверджених публічних залежностей `ds-worker cache Cargo.lock` звіряє SHA-256 з довіреним lock-файлом та копіює локальні архіви crates.io й записи індексу в `~/.local/state/ds-worker/cargo-public`. Усі перевірки Cargo мають доступ до цього окремого кешу. Команда не завантажує відсутніх пакетів. Перевір поле `missing`. Приватні реєстри й Git-залежності не імпортуються.
-- `ds_test(revisions={ID: REV, ID2: REV2}, checks=["test"])` або `ds-worker test ID=REV ID2=REV2 --checks test` об’єднує патчі у тимчасовій копії й поєднує незалежні правки в одному файлі. Конфлікти та несумісні бази відхиляються. Перевірки не змінюють оригінал. Застосування кожної ревізії потребує окремого рішення Codex.
+- `files` uses the selected files. `workspace` adds separately listed `build_files` or repeated `--build-file`. The local input limit is 2048 UTF-8 files, 512 KiB each, 16 MiB total. They are available only to local checks. If such files exist, automatic diagnostic forwarding and fixes are disabled. The freshness of local inputs is checked before applying.
+- `worktree` during a check creates a new in-memory Git repository with the selected files and a temporary branch. There is no history of the main project and no access to its Git directory.
+- Each check has its own HOME, tmpfs, disabled network, access only to system programs, selected copies and an allowed cache. Limits are 3 GiB memory, 96 processes and threads, a two-core quota, 120 seconds and 16 KiB of output per command. For a separate `ds_test` the total time is 40 seconds. Automatic checks use the shared run timeout. A fixed command list is executed. For untrusted code use a separate VM.
+- For approved public dependencies `ds-worker cache Cargo.lock` compares SHA-256 with the trusted lock file and copies local crates.io archives and index entries to `~/.local/state/ds-worker/cargo-public`. All Cargo checks have access to this separate cache. The command does not download missing packages. Check the `missing` field. Private registries and Git dependencies are not imported.
+- `ds_test(revisions={ID: REV, ID2: REV2}, checks=["test"])` or `ds-worker test ID=REV ID2=REV2 --checks test` merges patches in a temporary copy and combines independent edits in one file. Conflicts and incompatible bases are rejected. Checks do not change the original. Applying each revision requires a separate Codex decision.
 
-## Координація та бюджети
+## Coordination and budgets
 
-| Виклик MCP | Поведінка |
+| MCP call | Behavior |
 |---|---|
-| `ds_wait_any(turns={ID: 1, ID2: 2}, seconds=40)` | Перші завершені або заблоковані запуски. Порожній список означає закінчення очікування |
-| `ds_send(id, turn, message, priority="high")` | Черга до 12 уточнень. Доставлення на наступному виклику OpenCode в межах цього запуску. За потреби додай `source` і `revision` сумісного завершеного завдання. Передається погоджений текст |
-| `ds_logs(id, turn)` | Фази, прочитані діапазони, спроби, перевірки, знімки та квитанції без тексту повідомлень і діагностики. CLI `ds-worker logs ID` |
-| `ds_usage(ids=[ID, ID2])` | Лічильники за спробами, запусками, завданнями та разом. activity містить суму тривалостей, повтори й відновлення. quota_remaining=null означає відсутність достовірних даних. CLI `ds-worker usage ID ID2` |
-| `ds_diff(id, since_revision=REV)` | Зміни від збереженого знімка. Зберігай обидві ревізії для наступних сторінок. CLI `ds-worker diff ID --since-revision REV --json` |
-| `ds_rollback(id, revision, target)` | Відновлює незастосовану робочу копію. Потім потрібен `ds_resume(fresh=true)` із повним завданням |
+| `ds_wait_any(turns={ID: 1, ID2: 2}, seconds=40)` | First finished or blocked runs. An empty list means the wait ended |
+| `ds_send(id, turn, message, priority="high")` | Queue of up to 12 clarifications. Delivery on the next OpenCode call within this run. If needed add `source` and `revision` of a compatible finished job. The agreed text is passed |
+| `ds_logs(id, turn)` | Phases, read ranges, attempts, checks, snapshots and receipts without message text or diagnostics. CLI `ds-worker logs ID` |
+| `ds_usage(ids=[ID, ID2])` | Counters by attempt, run, job and total. activity contains the sum of durations, retries and recoveries. quota_remaining=null means no reliable data. CLI `ds-worker usage ID ID2` |
+| `ds_diff(id, since_revision=REV)` | Changes from the saved snapshot. Keep both revisions for later pages. CLI `ds-worker diff ID --since-revision REV --json` |
+| `ds_rollback(id, revision, target)` | Restores an unapplied working copy. Then `ds_resume(fresh=true)` with the full task is needed |
 
-Квитанція `queued` означає очікування, `delivered` фіксує початок кроку OpenCode із повідомленням, `unconfirmed` означає відсутність підтвердження. Якщо завдання вже завершилося, перевір останню відповідь та за потреби використай `ds_resume`. Для CLI доступна команда `ds-worker send ID "Уточнення" --turn 1 --priority high`.
+The receipt `queued` means waiting, `delivered` records the start of an OpenCode step with the message, `unconfirmed` means no confirmation. If the job has already finished, check the last response and use `ds_resume` if needed. For the CLI the command `ds-worker send ID "Clarification" --turn 1 --priority high` is available.
 
-Типове значення `size=unlimited` дозволяє продовжувати роботу порціями по 40 кроків без загального ліміту. Розмір `size` задає 30, 80 чи 150 кроків для small, medium чи large. Adaptive вибирає їх за кількістю файлів, пороги 5 і 20. Явний `max_steps` задає бюджет від трьох кроків. Два кроки резервуються для відновлення за достатнього бюджету. Лише для порожньої фінальної відповіді з кодом 0 і причиною stop можлива одна спроба отримати звіт у режимі читання. Автоматичного повтору застосування патча немає.
+By default, `size="unlimited"` runs in batches of 40 steps without an overall cap. Set `size` to `small`, `medium` or `large` for 30, 80 or 150 steps. Adaptive mode selects those budgets for fewer than 5 files, 5–19 files or 20+ files, respectively. An explicit `max_steps` must be at least 3. When the budget permits, the worker reserves two steps for recovery. If OpenCode exits with code 0, reason `stop` and an empty final answer, the worker can request a report once in read-only mode. It never retries patch application automatically.
 
-`max_input_tokens`, `max_output_tokens`, `max_reasoning_tokens` та `max_tool_calls` перевіряються за подіями OpenCode. Можливе перевищення в межах уже виконаного кроку. Грошовий ліміт `max_cost` відхиляється. Облік повторних читань фіксує однакові діапазони до редагування або скидання контексту.
+`max_input_tokens`, `max_output_tokens`, `max_reasoning_tokens` and `max_tool_calls` are checked against OpenCode events. An overrun within an already executed step is possible. The monetary limit `max_cost` is rejected. Repeated read tracking records identical ranges before an edit or context reset.
 
-Команду створює Codex, указавши `team_steps` у кореневому запиті. Для дочірнього запуску вкажи `parent`, той самий `cwd` та підмножину початкових файлів батьківського завдання. Доступні два рівні нащадків. Кожний запуск резервує весь свій бюджет кроків. Дочірні завдання не можуть розширити доступ до файлів або самостійно вмикати команди. `ds_stop(id, turn, tree=true)` на корені скасовує дерево й закриває його для нових запусків.
+Set `team_steps` on the root job to give the team a shared budget. For a child job, supply `parent`, the same `cwd` and a subset of the original parent files. The tree supports two levels of descendants. Each run reserves its full step budget. Children cannot expand file access or enable additional commands. Call `ds_stop(id, turn, tree=true)` on the root to cancel the tree and prevent new runs.
 
-## Дані та витрати
+## Data and costs
 
-Текст завдання й вибраний контекст обробляє зовнішній сервіс. Перевір вміст файлів перед надсиланням. Фільтр блокує низку типових імен файлів із секретами й символічні посилання. Він не розпізнає всі конфіденційні дані.
+The task text and selected context are processed by an external service. Check file contents before sending. The filter blocks a range of typical secret file names and symbolic links. It does not recognize all confidential data.
 
-У `~/.local/state/ds-worker/jobs/ID/` залишаються початкова копія, робочий каталог, патч і підкаталоги запусків із запитами, JSONL-подіями та звітами. Автоматичного очищення немає. В OpenCode також залишаються архівні сесії. Ізоляція використовує bubblewrap і systemd користувача. Сам клієнт OpenCode має доступ до мережі та свого каталогу даних для чинної авторизації й продовження сесій. Ключі в код обгортки не копіюються.
+The initial copy, working directory, patch and run subdirectories with requests, JSONL events and reports remain in `~/.local/state/ds-worker/jobs/ID/`. There is no automatic cleanup. OpenCode also keeps archived sessions. Isolation uses bubblewrap and user systemd. The OpenCode client itself has access to the network and its data directory for current authorization and session continuation. Keys are not copied into the wrapper code.
 
-Модель зафіксовано. Автоматичної заміни на GPT немає. Окремий перемикач [Use balance у Go](https://opencode.ai/docs/console/go) може дозволяти списання з балансу понад квоту. Його стан не перевірено й не змінено. Лічильники токенів від OpenCode не є рахунком.
+The worker uses a fixed model and never switches to GPT automatically. Check the [Go balance setting](https://opencode.ai/docs/console/go) before running unattended jobs. If enabled, it may allow spending beyond your quota. Refer to the provider for actual charges.
 
-## Локальна діагностика
+## Local diagnostics
 
-Для перевірки одним викликом виконай `ds-worker check`. Варіант `ds-worker check --json` повертає результат для автоматизації. Команда тестує інсталяцію, одночасні виклики, роботу служб і підключення Codex. У наскрізному тесті замість моделі працює локальна імітація. Наявність квоти Go ця команда не перевіряє.
+Run `ds-worker check` for a full diagnostic report or `ds-worker check --json` for automation. The suite checks the installation, sandbox, concurrent requests, MCP tools and Codex connection using a local model stub.
 
-
-Наступні перевірки обходяться без генерації відповідей моделями.
+The following checks do not generate model responses.
 
 ```bash
 cd ~/.local/share/ds-worker
@@ -225,8 +300,11 @@ timeout 30 python3 tests/codex_connection.py
 codex mcp get deepseek-worker
 ```
 
-Єдиний додатковий пакет MCP встановлено разом із залежностями в окреме середовище .venv. Для відновлення слугує `uv pip install -r requirements.txt` у цьому каталозі.
+To restore MCP dependencies in the installed virtual environment, run `uv pip install --python .venv/bin/python -r requirements.txt` from `~/.local/share/ds-worker`.
 
-## Вимкнення
+## Disable the integration
 
-Щоб прибрати автоматичну перевагу, видали лише позначений блок deepseek-delegate на початку ~/.codex/AGENTS.md. Щоб вимкнути MCP, виконай `codex mcp remove deepseek-worker`. Щоб прибрати навичку з каталогу, перемісти ~/.agents/skills/deepseek-delegate за його межі. Запущені завдання можна зупинити через CLI. Основний профіль OpenCode не змінювався.
+1. Stop any active jobs with `ds-worker stop ID --turn TURN`.
+2. If you added the example instructions, remove only the marked `deepseek-delegate` block from `~/.codex/AGENTS.md`.
+3. Run `codex mcp remove deepseek-worker` and move `~/.agents/skills/deepseek-delegate` outside the skills directory.
+4. Start a new Codex session. Your local job history and OpenCode credentials remain in place.
